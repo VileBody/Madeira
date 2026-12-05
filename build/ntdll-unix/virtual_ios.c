@@ -144,11 +144,9 @@ WINE_DECLARE_DEBUG_CHANNEL(virtual_ranges);
  * images; cube ~12-15). Silent overflow at 16 was costing us hours of
  * debugging — late modules' addresses fell through ios_jit_translate_addr
  * unchanged, leaking unix-mapped (non-executable) addresses to BLR. */
-/* 512: desktop mode holds the session's full aarch64 image set PLUS every
- * pseudo-process child's x64/EC set in one table. 64 overflowed at exactly
- * the 65th image (Thumper under desktop, 2026-07-06): concrt140 copied but
- * never registered → raw-VA DllMain call → unfixable exec-fault loop. */
-#define IOS_JIT_MAX_MAPPINGS 512
+/* The desktop, launchers and game share this table. GTA V Enhanced and
+ * Rockstar Launcher together exceed 512 mappings before the first game window. */
+#define IOS_JIT_MAX_MAPPINGS 4096
 #define IOS_JIT_MAX_CODE_RANGES 96
 struct ios_jit_mapping {
     void *pe_base;      /* Original PE image base address (unix mapping) */
