@@ -5263,12 +5263,17 @@ int server_pipe( int fd[2] )
 {
     int ret;
 #ifdef HAVE_PIPE2
-    static BOOL have_pipe2 = TRUE;
-
-    if (have_pipe2)
+    /* HAVE_PIPE2 comes from the build host. Older iPads need the pipe() fallback. */
+#ifdef WINE_IOS
+    if (__builtin_available(iOS 27.0, *))
+#endif
     {
-        if (!(ret = pipe2( fd, O_CLOEXEC ))) return ret;
-        if (errno == ENOSYS || errno == EINVAL) have_pipe2 = FALSE;  /* don't try again */
+        static BOOL have_pipe2 = TRUE;
+        if (have_pipe2)
+        {
+            if (!(ret = pipe2( fd, O_CLOEXEC ))) return ret;
+            if (errno == ENOSYS || errno == EINVAL) have_pipe2 = FALSE;  /* don't try again */
+        }
     }
 #endif
     if (!(ret = pipe( fd )))
