@@ -2957,6 +2957,49 @@ static int ios_unw_read( uint64_t addr, void *buf, unsigned int len )
 static int ios_unw_rd32( uint64_t a, unsigned int *v ) { return ios_unw_read( a, v, 4 ); }
 static int ios_unw_rd64( uint64_t a, uint64_t *v )     { return ios_unw_read( a, v, 8 ); }
 
+/* params[0] and params[1] are counted UTF-16 strings when the corresponding
+ * mask bits are set. Copy guest arguments before formatting, since even an
+ * invalid error-reporting argument must not take down the Wine host. */
+void ios_log_trackmania_notification( ULONG count, ULONG mask, void **params )
+{
+    const PEB *peb = NtCurrentTeb()->Peb;
+    const RTL_USER_PROCESS_PARAMETERS *process = peb ? peb->ProcessParameters : NULL;
+    ULONG i;
+
+    if (!process || !ios_image_name_is( process->ImagePathName.Buffer,
+            process->ImagePathName.Length / sizeof(WCHAR), "trackmania.exe" )) return;
+    for (i = 0; i < count && i < 2; i++)
+    {
+        const char *field = i == 0 ? "text" : "caption";
+        UNICODE_STRING value;
+        ULONG_PTR arg;
+        WCHAR copy[1024], shown[1040];
+        unsigned int bytes, len, offset;
+
+        if (!(mask & (1u << i))) continue;
+        if (!params || !ios_unw_read( (ULONG_PTR)params + i * sizeof(arg), &arg, sizeof(arg) ) ||
+            !ios_unw_read( arg, &value, sizeof(value) ) || value.Length > value.MaximumLength ||
+            value.Length % sizeof(WCHAR))
+        {
+            ERR( "[trackmania-harderror] %s: invalid string descriptor\n", field );
+            continue;
+        }
+        bytes = min( value.Length, sizeof(copy) );
+        if (bytes && !ios_unw_read( (ULONG_PTR)value.Buffer, copy, bytes ))
+        {
+            ERR( "[trackmania-harderror] %s: unreadable string\n", field );
+            continue;
+        }
+        len = madeira_redact_line_w( copy, bytes / sizeof(WCHAR), shown, ARRAY_SIZE(shown) );
+        ERR( "[trackmania-harderror] %s: %u UTF-16 bytes%s\n", field, value.Length,
+             bytes < value.Length ? " (truncated)" : "" );
+        /* Wine's debug-string formatter bounds each line. */
+        for (offset = 0; offset < len; offset += 32)
+            ERR( "[trackmania-harderror] %s+%u %s\n", field, offset,
+                 debugstr_wn( shown + offset, min( len - offset, 32u ) ) );
+    }
+}
+
 /* Locate the RUNTIME_FUNCTION covering `rva` in module `base`. Returns 1 and
  * fills *rf (3 dwords) on success; 0 means "no entry" == leaf function. */
 static int ios_unw_find_rf( uint64_t base, unsigned int rva, unsigned int rf[3] )

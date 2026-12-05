@@ -262,6 +262,9 @@ for src in $WINE_SRC/dlls/ntdll/unix/*.c; do
         thread)
             compile_one "$BUILD_DIR/thread_ios.c" "thread"
             ;;
+        system)
+            compile_one "$BUILD_DIR/system_ios.c" "system"
+            ;;
         sync)
             # madeira-bcd: a NULL keyed-event handle resolves per guest process
             # (ios_default_keyed_event, loader_ios.c), not to the first process's
