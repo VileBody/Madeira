@@ -1,5 +1,9 @@
 Madeira third-party notices (shipped in every built package)
 
+Includes work from BCD by thebcd69 (https://github.com/thebcd69/bcd-games)
+
+The Windows FEX modules include changes from BCD v0.1.1000 dated 2026-12-05 for this Madeira build. Source, patch details and original notices are in build/fex-patches/README.md and the bundled LICENSE-BCD.md.
+
 Madeira itself: GPL-3.0-or-later (LICENSE-MADEIRA-GPL-3.0.txt) with the
 Madeira Converter Exception, version 1 (LICENSE-MADEIRA-EXCEPTION.txt),
 which is a DRAFT and not in effect until adopted in a tagged release.

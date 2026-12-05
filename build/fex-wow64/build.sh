@@ -8,9 +8,9 @@ set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PATH="$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin:$PATH"
 B="$R/FEX/build-wow64"
-# Madeira's own FEX changes (build/fex-patches/README.md).
-bash "$R/build/fex-patches/apply.sh"
-cmake -S "$R/FEX" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+S="$(python3 "$R/build/fex-patches/prepare-windows.py" wow64)"
+O="$B/objects/$(basename "$S")"
+cmake -S "$S" -B "$O" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_range-v3=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_unordered_dense=ON \
     -DCMAKE_TOOLCHAIN_FILE="$R/FEX/Data/CMake/toolchain_mingw.cmake" \
@@ -20,5 +20,7 @@ cmake -S "$R/FEX" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DENABLE_LTO=OFF -DENABLE_ASSERTIONS=OFF -DENABLE_JEMALLOC_GLIBC_ALLOC=OFF \
     -DBUILD_TESTING=OFF -DBUILD_FEXCONFIG=OFF -DTUNE_ARCH=generic -DTUNE_CPU=none \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-cmake --build "$B" --target wow64fex
+cmake --build "$O" --target wow64fex
+mkdir -p "$B/Bin"
+cp "$O/Bin/libwow64fex.dll" "$B/Bin/libwow64fex.dll"
 cp "$B/Bin/libwow64fex.dll" "$R/app/Madeira/aarch64-windows/xtajit.dll" && ls -l "$R/app/Madeira/aarch64-windows/xtajit.dll"

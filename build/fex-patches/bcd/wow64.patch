@@ -1,0 +1,407 @@
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index e2413b6..02e0728 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -907,6 +907,22 @@ extern "C" void FEX_MadeiraIRCapMark(uint64_t GuestRIP);
+ extern "C" void FEX_MadeiraIRCapClear();
+ extern "C" uint64_t FEX_MadeiraIRCapCurrentRIP();
+ 
++// moffs-rip-v1 madeira-bcd (tools/patch-fex-ios-moffs-rip.py, round 630, Unreal Gold): env MADEIRA_FEX_MOFFS_RIP=1 gives MOV moffs
++// (opcodes A0-A3) a guest-RIP entry like every other memory instruction. CanHaveSideEffects knows the GPR/RIP/SIB memory operands
++// but not the literal address of MOV moffs, so the inline self-modifying-code handler resumed in front of such a store and ran the
++// register-only instructions before it twice. The entry emits no host instruction. Unset or any other value: unchanged. Read once.
++static bool MadeiraMoffsRip(const FEXCore::X86Tables::X86InstInfo* TableInfo) {
++  static const bool On = [] {
++    const char* Env = getenv("MADEIRA_FEX_MOFFS_RIP");
++    const bool Value = Env && Env[0] == '1' && Env[1] == '\0';
++    if (Value) {
++      LogMan::Msg::IFmt("[fex-moffs] MADEIRA_FEX_MOFFS_RIP=1: MOV moffs instructions record their guest RIP");
++    }
++    return Value;
++  }();
++  return On && TableInfo && (TableInfo->Flags & FEXCore::X86Tables::InstFlags::FLAGS_MEM_OFFSET);
++}
++
+ ContextImpl::GenerateIRResult
+ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestRIP, bool ExtendedDebugInfo, uint64_t MaxInst) {
+   FEXCORE_PROFILE_SCOPED("GenerateIR");
+@@ -938,7 +954,15 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     return {};
+   }
+ 
+-  Thread->OpDispatcher->ResetWorkingList();
++  if (!Thread->OpDispatcher->ResetWorkingList()) {   // pool-alloc-null-v1 madeira-bcd
++    // The IR buffer could not be allocated (the FEX address band is full and nothing idle was left to take back): no block is compiled;
++    // CompileBlock returns 0 and the guest gets its fault at its own RIP, instead of the emitter writing through NULL.
++    static int AllocN = 0;
++    if (AllocN++ < 12) {
++      LogMan::Msg::EFmt("[ir-alloc] rev=r652 no IR buffer for guest RIP {:#x} (the emulator's address band is exhausted): block not compiled", GuestRIP);
++    }
++    return {};
++  }
+ 
+   uint64_t TotalInstructions {0};
+   uint64_t TotalInstructionsLength {0};
+@@ -969,6 +993,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+     /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] GenerateIR: Calling DecodeInstructionsAtEntry...");
+     Thread->FrontendDecoder->DecodeInstructionsAtEntry(Thread, GuestCode, GuestRIP, MaxInst);
++    if (Thread->FrontendDecoder->AllocFailed()) {   // pool-alloc-null-v1 madeira-bcd
++      static int DecAllocN = 0;
++      if (DecAllocN++ < 12) {
++        LogMan::Msg::EFmt("[ir-alloc] rev=r652 no decoder buffer for guest RIP {:#x} (the emulator's address band is exhausted): block not compiled", GuestRIP);
++      }
++      Thread->OpDispatcher->DelayedDisownBuffer();
++      return {};
++    }
+     /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] GenerateIR: DecodeInstructionsAtEntry returned");
+ 
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+@@ -1078,7 +1110,8 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+         // that more explicitly later.
+         Thread->OpDispatcher->FlushRegisterCache(true);
+ 
+-        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo)) {
++        if (ExtendedDebugInfo || Thread->OpDispatcher->CanHaveSideEffects(TableInfo, DecodedInfo) ||
++            MadeiraMoffsRip(TableInfo)) { // madeira-bcd: MADEIRA_FEX_MOFFS_RIP=1 (tools/patch-fex-ios-moffs-rip.py)
+           Thread->OpDispatcher->_GuestOpcode(InstAddress - GuestRIP);
+         }
+ 
+@@ -2496,6 +2529,22 @@ static bool IosSkipInvalidationCallRetReset(FEXCore::Core::InternalThreadState*
+ 
+ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
++#ifdef FEX_IOS_HOST
++  /* inval-null-thread-v1 madeira-bcd (tools/patch-fex-ios-inval-null-thread.py, round 630, Outlast Y09766): a thread without a decoder or a
++   * lookup cache has nothing cached to drop; walking into it faulted with this mutex and the thread mutex held, and every game
++   * thread then waited for ever. Skip it, and say so (at most 8 times a run). */
++  if (!Thread || !Thread->FrontendDecoder || !Thread->LookupCache) {
++    static std::atomic<unsigned> NullN {0};
++    if (NullN.fetch_add(1, std::memory_order_relaxed) < 8) {
++      LogMan::Msg::EFmt("[inval-null] Thread={} CurrentFrame={} Decoder={} Lookup={} range={:#x}+{:#x}: a thread state without its "
++                        "caches is skipped rev=r630",
++                        static_cast<void*>(Thread), Thread ? static_cast<void*>(Thread->CurrentFrame) : nullptr,
++                        Thread ? static_cast<void*>(Thread->FrontendDecoder.get()) : nullptr,
++                        Thread ? static_cast<void*>(Thread->LookupCache.get()) : nullptr, Start, Length);
++    }
++    return;
++  }
++#endif
+ 
+   // Ensures now-modified mappings aren't cached as being in their previous non-executable state.
+   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 179a47d..d21e204 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -1019,6 +1019,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   // This minimizes lock contention of CodeBufferWriteMutex.
+   // [iOS-Madeira] verbose SSACount/TempBuf logs suppressed
+   auto TempCodeBufferInfo = TempAllocator.ReownOrClaimBufferWithSize(DesiredBufferRange);
++  if (!TempCodeBufferInfo.Ptr) {   // pool-alloc-null-v1 madeira-bcd: no temp buffer (the emulator's address band is exhausted): no code, CompileBlock returns 0
++    static int TempAllocN = 0;
++    if (TempAllocN++ < 12) {
++      LogMan::Msg::EFmt("[ir-alloc] rev=r652 no JIT temp buffer for guest RIP {:#x} (the emulator's address band is exhausted): block not compiled", Entry);
++    }
++    return {};
++  }
+   auto TempCodeBuffer = TempCodeBufferInfo.Ptr;
+   const uint32_t UsableBufferRange = TempCodeBufferInfo.Size - FEXCore::Utils::FEX_PAGE_SIZE;
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index fec669f..b846ccc 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -232,30 +232,36 @@ void OpDispatchBuilder::SecondaryALUOp(OpcodeArgs) {
+   switch (Op->OP) {
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 0):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 0):
++  // madeira-bcd: 0x82 is 0x80's 32-bit-only alias (tools/patch-fex-ios-op82-alias.py)
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 0):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 0):
+     IROp = FEXCore::IR::IROps::OP_ADD;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHADD;
+     break;
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 1):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 1):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 1):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 1):
+     IROp = FEXCore::IR::IROps::OP_OR;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHOR;
+     break;
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 4):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 4):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 4):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 4):
+     IROp = FEXCore::IR::IROps::OP_ANDWITHFLAGS;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHAND;
+     break;
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 5):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 5):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 5):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 5):
+     IROp = FEXCore::IR::IROps::OP_SUB;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHSUB;
+     break;
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x80), 6):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x81), 6):
++  case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x82), 6):
+   case OPD(FEXCore::X86Tables::TYPE_GROUP_1, OpToIndex(0x83), 6):
+     IROp = FEXCore::IR::IROps::OP_XOR;
+     AtomicIROp = FEXCore::IR::IROps::OP_ATOMICFETCHXOR;
+@@ -4707,8 +4713,10 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
+   }
+ }
+ 
+-void OpDispatchBuilder::ResetWorkingList() {
+-  IREmitter::ReownOrClaimBuffer();
++bool OpDispatchBuilder::ResetWorkingList() {
++  if (!IREmitter::ReownOrClaimBuffer()) {   // pool-alloc-null-v1 madeira-bcd
++    return false;
++  }
+ 
+   JumpTargets.clear();
+   BlockSetRIP = false;
+@@ -4717,6 +4725,7 @@ void OpDispatchBuilder::ResetWorkingList() {
+   CurrentCodeBlock = nullptr;
+   RegCache.Written = 0;
+   RegCache.Cached = 0;
++  return true;
+ }
+ 
+ void OpDispatchBuilder::UnhandledOp(OpcodeArgs) {
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 6676be2..762c5eb 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -59,6 +59,21 @@ uint64_t InvalidationTracker::OwnedSharedMutex::Self() {
+ static std::atomic<uint64_t> NestedNotificationSkips {0};
+ static std::atomic<uint64_t> NestedNotificationSkipsReported {0};
+ 
++// section-skip-v1 madeira-bcd (tools/patch-fex-ios-section-skip.py): MADEIRA_FEX_SECTION_SKIP=1 turns on the skip for unmapped sections that
++// were never executable (InvalidateContainingSection). Exactly "1"; off otherwise. Read once.
++static bool SectionSkipEnabled() {
++  static const bool Enabled = [] {
++    const char* Env = getenv("MADEIRA_FEX_SECTION_SKIP");
++    const bool On = Env && Env[0] == '1' && !Env[1];
++    if (On) {
++      LogMan::Msg::EFmt("[iOS-xrem] madeira-bcd section-skip=1 (MADEIRA_FEX_SECTION_SKIP=1): an unmapped section that was never "
++                        "executable takes no invalidation");
++    }
++    return On;
++  }();
++  return Enabled;
++}
++
+ #if !defined(ARCHITECTURE_arm64ec)
+ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX,
+                                          const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads, uint64_t GuestBase)
+@@ -472,14 +487,54 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     SectionSize += Info.RegionSize;
+   }
+ 
+-  InvalidateIntervalInternal(SectionBase, SectionSize);
++  /* section-skip-v1 madeira-bcd (tools/patch-fex-ios-section-skip.py, willfaust/FEX pull request #40 by Dragooon): with
++   * MADEIRA_FEX_SECTION_SKIP=1 a freed section that never was executable has nothing to invalidate. Nothing is compiled from a
++   * range outside XIntervals, and a range leaves XIntervals only after it is invalidated. A range that touches a sub-floor
++   * image's window (either of its two names, ml1207) takes the full path regardless. */
++  bool SkipInvalidation = false;
++  if (Free && SectionSkipEnabled()) {
++    // section-skip-v1 decision begin
++    bool Executable;
++    {
++      std::unique_lock Lock(IntervalsLock);
++      Executable = XIntervals.Intersect({SectionBase, SectionBase + SectionSize});
++    }
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++    {
++      const uint64_t End = SectionBase + SectionSize;
++      uint64_t Low, Real, WinSize;
++      for (int i = 0; !Executable && IosSubfloorEnum(i, &Low, &Real, &WinSize); i++) {
++        if (WinSize && ((SectionBase < Low + WinSize && End > Low) || (Real && SectionBase < Real + WinSize && End > Real))) {
++          Executable = true;
++        }
++      }
++    }
++#endif
++    SkipInvalidation = !Executable;
++    // section-skip-v1 decision end
++  }
++  if (!SkipInvalidation) {
++    InvalidateIntervalInternal(SectionBase, SectionSize);
++  }
+ 
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+-    LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
+-                      SectionBase, SectionBase + SectionSize);
++    if (SkipInvalidation) {
++      static std::atomic<uint32_t> DataUnmaps;
++      const auto N = DataUnmaps.fetch_add(1, std::memory_order_relaxed) + 1;
++      if (N <= 8 || !(N & 1023)) {
++        LogMan::Msg::EFmt("[iOS-xrem] via=section-data #{} tracker={} {:#x}-{:#x}: never executable, no invalidation", N,
++                          static_cast<void*>(this), SectionBase, SectionBase + SectionSize);
++      }
++    } else {
++      LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
++                        SectionBase, SectionBase + SectionSize);
++    }
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    if (DEPDisabled) {   // dep-promote-stale-v1 madeira-bcd: a freed page is no longer "promoted"
++      DEPPromotedIntervals.Remove({SectionBase, SectionBase + SectionSize});
++    }
+     ForgetHotSMCPages(SectionBase, SectionBase + SectionSize);
+   }
+ 
+@@ -517,6 +572,9 @@ void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t S
+     }
+     XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+     RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    if (DEPDisabled) {   // dep-promote-stale-v1 madeira-bcd: a freed page is no longer "promoted"
++      DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    }
+     ForgetHotSMCPages(AlignedBase, AlignedBase + AlignedSize);
+   }
+ }
+@@ -735,7 +793,9 @@ FEXCore::IntervalList<uint64_t>::Interval InvalidationTracker::PromoteDEPRegionL
+   const auto AlignedSize = (BaseAddress - AlignedBase + Info.RegionSize + FEXCore::Utils::FEX_PAGE_SIZE - 1) & FEXCore::Utils::FEX_PAGE_MASK;
+   FEXCore::IntervalList<uint64_t>::Interval ProtInterval {AlignedBase, AlignedBase + AlignedSize};
+ 
+-  if (DEPPromotedIntervals.Query(Address).Enclosed) {
++  // dep-promote-stale-v1 madeira-bcd: a record of an earlier promotion counts only while the page is still executable; a page that was freed and allocated
++  // again (a stale record) is promoted again, instead of being reported as not executable.
++  if (DEPPromotedIntervals.Query(Address).Enclosed && XIntervals.Query(Address).Enclosed) {
+     return ProtInterval;
+   }
+ 
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 4a2dd6f..d06f9f8 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -56,6 +56,7 @@ $end_info$
+ #include <mutex>
+ #include <utility>
+ #include <unordered_map>
++#include <new> // madeira-bcd: wow64-ctor-guard v1 (placement new for the thread map)
+ #include <ntstatus.h>
+ #include <windef.h>
+ #include <winternl.h>
+@@ -357,7 +358,40 @@ std::optional<FEX::Windows::CPUFeatures> CPUFeatures;
+ std::optional<FEX::Windows::OvercommitTracker> OvercommitTracker;
+ std::optional<FEX::Windows::ImageTracker> ImageTracker;
+ 
+-std::mutex ThreadCreationMutex;
++// wow64-tcm-recursive v1 madeira-bcd (tools/patch-fex-ios-wow-recursive-tcm.py; FTL PHE15B, Peggle SF5ZDS, night round 2026-11-11).
++// wow64.dll's NtProtectVirtualMemory thunk holds this lock from BTCpuNotifyMemoryProtect(FALSE) to (TRUE) while the unix call stores the old
++// protection through the 32-bit program's own pointer. A sound library (BASS) passes a pointer into an SMC-armed page, the store faults, and
++// the exception path (BTCpuResetToConsistentStateImpl's AV branch) takes this lock again on the same thread. A std::mutex waits for
++// itself for ever; this one lets its owner in again. Zero-state like the std::mutex it wraps (constinit: no run-time constructor).
++class RecursiveThreadCreationMutex {
++public:
++  void lock() {
++    const auto Self = reinterpret_cast<uintptr_t>(CurrentTEB());
++    if (Self && Owner.load(std::memory_order_relaxed) == Self) {
++      ++Depth;
++      return;
++    }
++    M.lock();
++    Owner.store(Self, std::memory_order_relaxed);
++    Depth = 1;
++  }
++
++  void unlock() {
++    if (Depth > 1) {
++      --Depth;
++      return;
++    }
++    Depth = 0;
++    Owner.store(0, std::memory_order_relaxed);
++    M.unlock();
++  }
++
++private:
++  std::mutex M;
++  std::atomic<uintptr_t> Owner {0};
++  uint32_t Depth {0};
++};
++constinit RecursiveThreadCreationMutex ThreadCreationMutex;
+ // Map of TIDs to their FEX thread state, `ThreadCreationMutex` must be locked when accessing
+ std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*> Threads;
+ 
+@@ -1125,6 +1159,13 @@ extern "C" __attribute__((naked)) void IosWowSyscallEntry() {
+ 
+ void BTCpuProcessInit() {
+   FEX::Windows::InitCRTProcess();
++#ifdef FEX_IOS_HOST
++  /* madeira-bcd: wow64-ctor-guard v1. The state of this module's global thread map as the module
++   * starts. A map its static initialiser touched has max_load_factor 1; an all-zero one (0) makes the
++   * first emplace throw, and the throw ends the process (see tools/patch-fex-ios-wow-threads-ctor.py). */
++  IosRawReport("E [wow64-ctor] madeira-bcd: Threads@{} max_load_factor={} bucket_count={} size={} (1 = the static initialiser ran)",
++               static_cast<void*>(&Threads), Threads.max_load_factor(), Threads.bucket_count(), Threads.size());
++#endif
+ 
+ #ifdef FEX_IOS_HOST
+   /* MADEIRA: import the TEB TSD slot offset before anything reads a TEB. A missing or zero export
+@@ -1510,11 +1551,28 @@ void BTCpuProcessInit() {
+ 
+ void BTCpuProcessTerm(HANDLE Handle, BOOL After, ULONG Status) {}
+ 
++#ifdef FEX_IOS_HOST
++// madeira-bcd: thread-init-nomem v1: not declared by FEX's winternl.h; ntdll exports it (Source/Windows/Defs/ntdll.def)
++extern "C" NTSTATUS WINAPI NtTerminateThread(HANDLE, LONG);
++#endif
+ void BTCpuThreadInit() {
+   static constexpr size_t DefaultWow64CS {4};
+-  std::scoped_lock Lock(ThreadCreationMutex);
++  std::unique_lock Lock(ThreadCreationMutex); // madeira-bcd: thread-init-nomem v1: released before a thread without a state ends
+   FEX::Windows::InitCRTThread();
+   auto* Thread = CTX->CreateThread(0, 0);
++#ifdef FEX_IOS_HOST
++  /* madeira-bcd: thread-init-nomem v1 (tools/patch-fex-ios-thread-init-nomem.py, round 630): CreateThread returns NULL when the emulator's
++   * window has no room for another thread state (the 32-bit Steam client on a 63 GB address map: 9PB1B5, W2J15H, R883EG).
++   * The lines below used it at once and the NULL read ended the whole process. This thread ends alone instead; the lock is
++   * released first, since the thread never returns from NtTerminateThread. */
++  if (!Thread) {
++    LogMan::Msg::EFmt("[wow64-tls] tid={:#x} CreateThread returned null: no room for another thread state; this thread ends "
++                      "with STATUS_NO_MEMORY (madeira-bcd thread-init-nomem)", GetCurrentThreadId());
++    Lock.unlock();
++    NtTerminateThread(NtCurrentThread(), STATUS_NO_MEMORY);
++    return;
++  }
++#endif
+ 
+   // Default segment setup.
+   auto Frame = Thread->CurrentFrame;
+@@ -1563,6 +1621,17 @@ void BTCpuThreadInit() {
+   }
+ #endif
+ 
++#ifdef FEX_IOS_HOST
++  /* madeira-bcd: wow64-ctor-guard v1. A thread map that still has no initial state (max_load_factor 0:
++   * its static initialiser did not take effect, as on iOS 18) would throw inside emplace below, and the
++   * throw ends the process. Construct it now; a map that was initialised never gets here. */
++  if (Threads.max_load_factor() <= 0.0f) {
++    LogMan::Msg::EFmt("[wow64-ctor] madeira-bcd: Threads@{} max_load_factor={} bucket_count={} size={}: the static initialiser "
++                      "had no effect; constructing the thread map now",
++                      static_cast<void*>(&Threads), Threads.max_load_factor(), Threads.bucket_count(), Threads.size());
++    ::new (static_cast<void*>(&Threads)) std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>();
++  }
++#endif
+   auto ThreadTID = GetCurrentThreadId();
+   Threads.emplace(ThreadTID, Thread);
+   if (StatAllocHandler) {
+@@ -1983,7 +2052,12 @@ bool BTCpuResetToConsistentStateImpl(EXCEPTION_POINTERS* Ptrs) {
+           Context->Pc = Config.AbsoluteLoopTopAddressFillSRA;
+           Context->X1 = 1; // Set ENTRY_FILL_SRA_SINGLE_INST_REG to force a single step
+         } else {
+-          LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
++          // Modified by BCD (2026-12-02): preserve the 256-line diagnostic threshold, then sample repeated faults.
++          static std::atomic<uint64_t> HandledSmcWrites {};
++          const auto Count = HandledSmcWrites.fetch_add(1, std::memory_order_relaxed) + 1;
++          if (Count <= 256 || Count % 4096 == 0) {
++            LogMan::Msg::DFmt("Handled self-modifying code: pc: {:X} fault: {:X}", Context->Pc, FaultAddress);
++          }
+         }
+         return true;
+       }

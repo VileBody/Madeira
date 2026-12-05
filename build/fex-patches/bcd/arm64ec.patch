@@ -1,0 +1,1157 @@
+diff --git a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+index 0cf5d2c..d216c82 100644
+--- a/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
++++ b/FEXCore/Source/Interface/Core/ArchHelpers/Arm64Emitter.cpp
+@@ -36,6 +36,9 @@ extern "C" uint32_t IosTebTsdOffset = 0;
+ #if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
+ // Set by ARM64EC/Module.cpp before the dispatcher is emitted. See CallRetStackUsed in Arm64Emitter.h.
+ extern "C" uint32_t IosCallRetStackElided = 0;
++// callret-small-v1 madeira-bcd: set by ARM64EC/Module.cpp before InitCore. See CallRetStackBytes in
++// InternalThreadState.h; 0 keeps CALLRET_STACK_SIZE.
++extern "C" uint32_t IosCallRetReserveBytes = 0;
+ #endif
+ 
+ namespace FEXCore::CPU {
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index e2413b6..7ba9405 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -541,6 +541,11 @@ void ContextImpl::InitializeCompiler(FEXCore::Core::InternalThreadState* Thread)
+   Thread->OpDispatcher->SetMultiblock(Config.Multiblock);
+   LogMan::Msg::EFmt("[TI-IC] lookupcache");
+   Thread->LookupCache = fextl::make_unique<FEXCore::LookupCache>(this);
++#ifdef FEX_IOS_HOST
++  if (!Thread->LookupCache->GetL1Pointer()) { // BCD lookup-cache allocation guard
++    return;
++  }
++#endif
+   LogMan::Msg::EFmt("[TI-IC] decoder");
+   Thread->FrontendDecoder = fextl::make_unique<FEXCore::Frontend::Decoder>(Thread);
+   Thread->PassManager = fextl::make_unique<FEXCore::IR::PassManager>();
+@@ -647,6 +652,12 @@ ContextImpl::CreateThread(uint64_t InitialRIP, uint64_t StackPointer, const FEXC
+ #endif
+ 
+   InitializeCompiler(Thread);
++#ifdef FEX_IOS_HOST
++  if (!Thread->LookupCache->GetL1Pointer()) {
++    delete Thread;
++    return nullptr; // the ARM64EC caller unwinds with STATUS_NO_MEMORY
++  }
++#endif
+ 
+   Thread->CurrentFrame->State.DeferredSignalRefCount.Store(0);
+ 
+@@ -796,7 +807,7 @@ void ResetCallRetStack(FEXCore::Core::InternalThreadState* Thread, const char* S
+ 
+   // The FULL reservation -- see the note above. This decommit is what returns
+   // the pages; clipping it strands the remainder resident.
+-  FEXCore::Allocator::VirtualDontNeed(Thread->CallRetStackBase, TS::CALLRET_STACK_SIZE);
++  FEXCore::Allocator::VirtualDontNeed(Thread->CallRetStackBase, FEXCore::Core::CallRetStackBytes());   /* callret-small-v1 madeira-bcd: the thread's own size */
+ 
+   for (size_t i = 0; i < CallRetSiteCount; ++i) {
+     if (Site && strcmp(Site, CallRetSiteNames[i]) == 0) {
+@@ -806,7 +817,7 @@ void ResetCallRetStack(FEXCore::Core::InternalThreadState* Thread, const char* S
+   }
+ 
+   const uint64_t N = CallRetResets.fetch_add(1, std::memory_order_relaxed) + 1;
+-  const uint64_t B = CallRetBytesReset.fetch_add(TS::CALLRET_STACK_SIZE, std::memory_order_relaxed) + TS::CALLRET_STACK_SIZE;
++  const uint64_t B = CallRetBytesReset.fetch_add(FEXCore::Core::CallRetStackBytes(), std::memory_order_relaxed) + FEXCore::Core::CallRetStackBytes();
+ 
+ #ifdef FEX_IOS_HOST
+   // Closing summary for the generation we just left, filled under the lock and
+@@ -877,7 +888,7 @@ void ResetCallRetStack(FEXCore::Core::InternalThreadState* Thread, const char* S
+ 
+   if ((N & 0x3ff) == 0) {
+     LogMan::Msg::EFmt("[callret] ml610 resets={} bytes={}MB per_reset={}KB site={} by_site core={} cpubackend={} jit-rollover={}", N,
+-                      B >> 20, TS::CALLRET_STACK_SIZE >> 10, Site, CallRetResetsBySite[0].load(std::memory_order_relaxed),
++                      B >> 20, FEXCore::Core::CallRetStackBytes() >> 10, Site, CallRetResetsBySite[0].load(std::memory_order_relaxed),
+                       CallRetResetsBySite[1].load(std::memory_order_relaxed), CallRetResetsBySite[2].load(std::memory_order_relaxed));
+   }
+ }
+@@ -938,7 +949,15 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+     return {};
+   }
+ 
+-  Thread->OpDispatcher->ResetWorkingList();
++  if (!Thread->OpDispatcher->ResetWorkingList()) {   // pool-alloc-null-v1 madeira-bcd
++    // The IR buffer could not be allocated (the FEX address band is full and nothing idle was left to take back): no block is compiled;
++    // CompileBlock returns 0 and the guest gets its fault at its own RIP, instead of the emitter writing through NULL.
++    static int AllocN = 0;
++    if (AllocN++ < 12) {
++      LogMan::Msg::EFmt("[ir-alloc] rev=r652 no IR buffer for guest RIP {:#x} (the emulator's address band is exhausted): block not compiled", GuestRIP);
++    }
++    return {};
++  }
+ 
+   uint64_t TotalInstructions {0};
+   uint64_t TotalInstructionsLength {0};
+@@ -969,6 +988,14 @@ ContextImpl::GenerateIR(FEXCore::Core::InternalThreadState* Thread, uint64_t Gue
+ 
+     /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] GenerateIR: Calling DecodeInstructionsAtEntry...");
+     Thread->FrontendDecoder->DecodeInstructionsAtEntry(Thread, GuestCode, GuestRIP, MaxInst);
++    if (Thread->FrontendDecoder->AllocFailed()) {   // pool-alloc-null-v1 madeira-bcd
++      static int DecAllocN = 0;
++      if (DecAllocN++ < 12) {
++        LogMan::Msg::EFmt("[ir-alloc] rev=r652 no decoder buffer for guest RIP {:#x} (the emulator's address band is exhausted): block not compiled", GuestRIP);
++      }
++      Thread->OpDispatcher->DelayedDisownBuffer();
++      return {};
++    }
+     /* perf-silenced */ // LogMan::Msg::IFmt("[iOS] GenerateIR: DecodeInstructionsAtEntry returned");
+ 
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+@@ -1493,6 +1520,11 @@ static void IosMonoTryActivate(ContextImpl* CTX, FEXCore::Core::InternalThreadSt
+ }
+ #endif
+ 
++#if defined(FEX_IOS_HOST) && defined(_WIN32)
++// exit-runaway-v2 madeira-bcd (tools/patch-fex-ios-exit-runaway.py, round 630): ntdll's, as JIT.cpp declares NtTerminateProcess
++extern "C" unsigned char RtlDllShutdownInProgress(void);
++extern "C" int32_t NtTerminateProcess(void* ProcessHandle, int32_t ExitStatus);
++#endif
+ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_t GuestRIP, uint64_t MaxInst) {
+   if constexpr (BLOCK_DEBUGGING) {
+     // Block debugging logic is hand-written and needs to be handled with care.
+@@ -1713,6 +1745,19 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+    * Back to IsAddressInCodeBuffer alone, which is sound with no discrimination needed: FEX's own
+    * emitted code is never guest code under any classification. */
+   if (GuestRIP >= 0x7400000000ULL || RIPInFEXCodeBuffer) {
++#if defined(FEX_IOS_HOST) && defined(_WIN32)
++    /* exit-runaway-v2 madeira-bcd (round 630, agent A2 S18): the loader is shutting this process down and the emulator, torn down by its
++     * DLL detach, was asked for a host address: nothing that runs now can be emulated. End the process the way the loader was
++     * about to (its second NtTerminateProcess) instead of compiling the same page for ever (Enshrouded PG716Q, 0CAY0F, 2TKD32). */
++    if (RtlDllShutdownInProgress()) {
++      static std::atomic<uint32_t> ExitRunaway {0};
++      if (ExitRunaway.fetch_add(1, std::memory_order_relaxed) == 0) {   // v2 (round 660): the first hit, see the docstring
++        LogMan::Msg::EFmt("[exit-runaway] madeira-bcd: the process is shutting down and the emulator was asked for host address {:#x}: "
++                          "ending the process (STATUS_PROCESS_IS_TERMINATING)", GuestRIP);
++        NtTerminateProcess(reinterpret_cast<void*>(-1), static_cast<int32_t>(0xC000010A)); // STATUS_PROCESS_IS_TERMINATING
++      }
++    }
++#endif
+     static uint32_t BogusRIPCount = 0;
+     if (BogusRIPCount < 16) {
+       BogusRIPCount++;
+@@ -1860,7 +1905,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+        * out-of-window says the predictor stack was reset and no chain exists. */
+       const uint64_t CRBase = Frame ? Frame->State.callret_sp_base : 0;
+       const uint64_t CRSp = Frame ? Frame->State.callret_sp : 0;
+-      const uint64_t CREnd = CRBase + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
++      const uint64_t CREnd = CRBase + FEXCore::Core::CallRetStackBytes();
+       if (!CRBase || CRSp < CRBase || CRSp >= CREnd) {
+         LogMan::Msg::EFmt("[callret-chain] UNAVAILABLE sp={:#x} outside [{:#x},{:#x}) -- no chain", CRSp, CRBase, CREnd);
+       } else {
+@@ -1877,7 +1922,7 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+           }
+           LogMan::Msg::EFmt("[callret-chain] #{:<2} guest_ret={:#x} host={:#x}", i, GuestRet, HostRet);
+         }
+-        LogMan::Msg::EFmt("[callret-chain] depth_used={:#x} nonzero={} (sp={:#x} base={:#x})", CRBase + FEXCore::Core::InternalThreadState::CALLRET_DEFAULT_OFFSET - CRSp,
++        LogMan::Msg::EFmt("[callret-chain] depth_used={:#x} nonzero={} (sp={:#x} base={:#x})", CRBase + FEXCore::Core::CallRetDefaultOffset() - CRSp,
+                           NonZero, CRSp, CRBase);
+       }
+     }
+@@ -1909,11 +1954,11 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+     auto *Thread = Frame ? Frame->Thread : nullptr;
+     uint64_t crsp = Frame ? Frame->State.callret_sp : 0;
+     uint64_t crbase = Thread ? reinterpret_cast<uint64_t>(Thread->CallRetStackBase) : 0;
+-    uint64_t crend = crbase + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
++    uint64_t crend = crbase + FEXCore::Core::CallRetStackBytes();
+     if (crbase != 0 && (crsp < crbase || crsp >= crend)) {
+       static volatile uint32_t oob_cnt = 0;
+       uint32_t n = __sync_add_and_fetch(&oob_cnt, 1);
+-      uint64_t default_loc = crbase + FEXCore::Core::InternalThreadState::CALLRET_DEFAULT_OFFSET;
++      uint64_t default_loc = crbase + FEXCore::Core::CallRetDefaultOffset();
+       const char *kind = (crsp < crbase) ? "UNDERFLOW" : "OVERFLOW";
+       if (n <= 16) {
+         LogMan::Msg::EFmt("[CALLRET_OOB #{}] {} callret_sp=0x{:x}  "
+@@ -2496,6 +2541,22 @@ static bool IosSkipInvalidationCallRetReset(FEXCore::Core::InternalThreadState*
+ 
+ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
++#ifdef FEX_IOS_HOST
++  /* inval-null-thread-v1 madeira-bcd (tools/patch-fex-ios-inval-null-thread.py, round 630, Outlast Y09766): a thread without a decoder or a
++   * lookup cache has nothing cached to drop; walking into it faulted with this mutex and the thread mutex held, and every game
++   * thread then waited for ever. Skip it, and say so (at most 8 times a run). */
++  if (!Thread || !Thread->FrontendDecoder || !Thread->LookupCache) {
++    static std::atomic<unsigned> NullN {0};
++    if (NullN.fetch_add(1, std::memory_order_relaxed) < 8) {
++      LogMan::Msg::EFmt("[inval-null] Thread={} CurrentFrame={} Decoder={} Lookup={} range={:#x}+{:#x}: a thread state without its "
++                        "caches is skipped rev=r630",
++                        static_cast<void*>(Thread), Thread ? static_cast<void*>(Thread->CurrentFrame) : nullptr,
++                        Thread ? static_cast<void*>(Thread->FrontendDecoder.get()) : nullptr,
++                        Thread ? static_cast<void*>(Thread->LookupCache.get()) : nullptr, Start, Length);
++    }
++    return;
++  }
++#endif
+ 
+   // Ensures now-modified mappings aren't cached as being in their previous non-executable state.
+   // Accessing FrontendDecoder is safe as the thread's code invalidation mutex must be locked here.
+@@ -2607,9 +2668,59 @@ void ContextImpl::RemoveCustomIREntrypoint(FEXCore::Core::InternalThreadState* T
+ }
+ 
+ 
++#ifdef FEX_IOS_HOST
++/* mono-bp-unlocked-miss-v1 madeira-bcd: MADEIRA_MONO_BP_UNLOCKED_MISS=1 opts in (read once). See MonoBackpatcherWrite. */
++static bool IosMonoMissUnlocked() {
++  /* A plain tri-state like the other switches of this module (no guarded static); two threads that race here read the same environment. */
++  static int On = -1;
++  if (On < 0) {
++    const char* Env = getenv("MADEIRA_MONO_BP_UNLOCKED_MISS");
++    On = (Env && Env[0] == '1' && !Env[1]) ? 1 : 0;
++  }
++  return On == 1;
++}
++#endif
++
+ void ContextImpl::MonoBackpatcherWrite(FEXCore::Core::CpuStateFrame* Frame, uint8_t Size, uint64_t Address, uint64_t Value) {
+   auto Thread = Frame->Thread;
+   auto CTX = static_cast<ContextImpl*>(Thread->CTX);
++#ifdef FEX_IOS_HOST
++  if (IosMonoMissUnlocked() && (Size == 4 || Size == 8)) {
++    /* mono-bp-unlocked-miss-v1 madeira-bcd: the store of an alias MISS runs without CodeInvalidationMutex. The direct store to a
++     * read+execute page raises an access violation inside this native function; the exception leaves it without running the
++     * lock's destructor and the thread then waits for the mutex it still owns ("[fexlock] STUCK write-wait", owner == waiter;
++     * Kindergarten, Mycopunk, Skate Story, build 622). A hit is stored through the alias under the mutex as before. */
++    uint64_t RW = 0;
++    {
++      auto lk = GuardSignalDeferringSection(CTX->CodeInvalidationMutex, Thread);
++      RW = IosMonoResolveRW(Address, Size);
++      ios_fex_mono_count_helper(RW ? 0 : 1);
++      if (RW) {
++        if (Size == 8) {
++          *reinterpret_cast<uint64_t*>(RW) = Value;
++        } else {
++          *reinterpret_cast<uint32_t*>(RW) = Value;
++        }
++      }
++    }
++    if (!RW) {
++      static std::atomic<int> MissLog {0};
++      if (MissLog.fetch_add(1, std::memory_order_relaxed) < 8) {
++        LogMan::Msg::EFmt("[mono-bp] RW miss: guest {:x} size {}: the direct store runs outside CodeInvalidationMutex "
++                          "(MADEIRA_MONO_BP_UNLOCKED_MISS=1, mono-bp-unlocked-miss-v1)",
++                          Address, Size);
++      }
++      const uint64_t Dest = Address + CTX->GetGuestBase();
++      if (Size == 8) {
++        *reinterpret_cast<uint64_t*>(Dest) = Value;
++      } else {
++        *reinterpret_cast<uint32_t*>(Dest) = Value;
++      }
++    }
++    CTX->SyscallHandler->InvalidateGuestCodeRange(Thread, Address, Size);
++    return;
++  }
++#endif
+   {
+     auto lk = GuardSignalDeferringSection(CTX->CodeInvalidationMutex, Thread);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index 179a47d..b0d699e 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -65,6 +65,7 @@ inline void IOSFlushOneInstr(void* RWAddr, void* RXAddr) {
+ #include <FEXCore/HLE/SyscallHandler.h>
+ 
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <unistd.h>
+ 
+@@ -927,7 +928,24 @@ void Arm64JITCore::EmitSuspendInterruptCheck() {
+ #endif
+ }
+ 
+-void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF) {
++// callret-lean-test:begin
++/* callret-lean-v1 madeira-bcd (tools/patch-fex-ios-callret-lean.py; from Porthole's patch 0143): whether the suspend doorbell test
++ * is left out at the point a guest CALL returns to. Only exactly "1" is on (default off); read once, when the process's emulator
++ * first emits such a point. Only the iOS ARM64EC module has the switch. */
++static bool CallRetLeanEnabled() {
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  static const bool On = [] {
++    const char* Env = getenv("MADEIRA_FEX_CALLRET_LEAN");
++    return Env && Env[0] == '1' && !Env[1];
++  }();
++  return On;
++#else
++  return false;
++#endif
++}
++// callret-lean-test:end
++
++void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool SkipSuspendCheck) {
+   // Get the address of the JITCodeHeader and store in to the core state.
+   // Two instruction cost, each 1 cycle.
+   adr_OrRestart(TMP1, &HeaderLabel);
+@@ -971,7 +989,11 @@ void Arm64JITCore::EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool C
+     }
+   }
+ 
+-  EmitSuspendInterruptCheck();
++  /* callret-lean-v1 madeira-bcd: the doorbell test is left out at the point a CALL returns to (the callee's own entry point, or
++   * ExitFunctionEC for an ARM64EC callee, tested it on the way). Every other entry point and every backward jump keeps its test. */
++  if (!SkipSuspendCheck) {
++    EmitSuspendInterruptCheck();
++  }
+ }
+ 
+ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size, bool SingleInst, const FEXCore::IR::IRListView* IR,
+@@ -1019,6 +1041,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+   // This minimizes lock contention of CodeBufferWriteMutex.
+   // [iOS-Madeira] verbose SSACount/TempBuf logs suppressed
+   auto TempCodeBufferInfo = TempAllocator.ReownOrClaimBufferWithSize(DesiredBufferRange);
++  if (!TempCodeBufferInfo.Ptr) {   // pool-alloc-null-v1 madeira-bcd: no temp buffer (the emulator's address band is exhausted): no code, CompileBlock returns 0
++    static int TempAllocN = 0;
++    if (TempAllocN++ < 12) {
++      LogMan::Msg::EFmt("[ir-alloc] rev=r652 no JIT temp buffer for guest RIP {:#x} (the emulator's address band is exhausted): block not compiled", Entry);
++    }
++    return {};
++  }
+   auto TempCodeBuffer = TempCodeBufferInfo.Ptr;
+   const uint32_t UsableBufferRange = TempCodeBufferInfo.Size - FEXCore::Utils::FEX_PAGE_SIZE;
+ 
+@@ -1103,6 +1132,8 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+           // If we just emitted a call, but the block we're now emitting is not the return block so don't fallthrough.
+           b_OrRestart(PendingCallReturnTargetLabel);
+         }
++        // callret-lean-v1 madeira-bcd: this entry point directly follows the CALL it is the return block of, and nothing branches into it here
++        const bool IsCallReturnFallthrough = PendingCallReturnTargetLabel == &IsReturnTarget->second && !PendingTargetLabel;
+         PendingCallReturnTargetLabel = nullptr;
+ 
+         BindOrRestart(&IsReturnTarget->second);
+@@ -1112,7 +1143,7 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+         /* ml1206: the high 16 bits carry the bytes left in this translation from the block start, so the
+          * dump can print the whole block (guest addresses stay below 2^48). */
+         IosRingEntryRIP = BlockStartRIP | (std::min<uint64_t>(Entry + Size - BlockStartRIP, 0xffff) << 48);   /* ml1205 */
+-        EmitEntryPoint(JITCodeHeaderLabel, CheckTF);
++        EmitEntryPoint(JITCodeHeaderLabel, CheckTF, IsCallReturnFallthrough && CallRetLeanEnabled());
+         // [iOS-Madeira] verbose EmitEntryPoint-done log suppressed
+       }
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+index dbdb492..397d8d4 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
++++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
+@@ -697,7 +697,9 @@ private:
+ 
+   void EmitSuspendInterruptCheck();
+ 
+-  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF);
++  // callret-lean-v1 madeira-bcd (tools/patch-fex-ios-callret-lean.py): SkipSuspendCheck leaves the suspend doorbell test out of
++  // the entry point; only the point a CALL falls through into asks for it, and only with MADEIRA_FEX_CALLRET_LEAN=1.
++  void EmitEntryPoint(ARMEmitter::BackwardLabel& HeaderLabel, bool CheckTF, bool SkipSuspendCheck = false);
+ 
+ #define DEF_OP(x) void Op_##x(IR::IROp_Header const* IROp, IR::Ref Node)
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.cpp b/FEXCore/Source/Interface/Core/LookupCache.cpp
+index 1b93edb..b700f3b 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.cpp
++++ b/FEXCore/Source/Interface/Core/LookupCache.cpp
+@@ -70,7 +70,9 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+ #else
+     AllocationBase = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(AllocationSize, false, false));
+ #endif
++#ifndef FEX_IOS_HOST
+     LOGMAN_THROW_A_FMT(AllocationBase != -1ULL, "Failed to allocate L1-only LookupCache");
++#endif
+ 
+     // No L2 regions exist. Leave these pointing at nothing usable so a stray
+     // consumer faults immediately instead of scribbling on the L1 array.
+@@ -90,10 +92,22 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+ #else
+     AllocationBase = reinterpret_cast<uintptr_t>(FEXCore::Allocator::VirtualAlloc(TotalCacheSize, false, false));
+ #endif
++#ifndef FEX_IOS_HOST
+     LOGMAN_THROW_A_FMT(AllocationBase != -1ULL, "Failed to allocate PagePointer");
++#endif
+     PagePointer = AllocationBase;
+   }
+ 
++#ifdef FEX_IOS_HOST
++  // BCD lookup-cache allocation guard: VirtualAlloc can return NULL when the arena is full.
++  if (!AllocationBase || AllocationBase == static_cast<uintptr_t>(-1)) {
++    LogMan::Msg::EFmt("[TI-IC] lookup cache unavailable ({} bytes), refusing thread startup", AllocationSize);
++    AllocationBase = 0;
++    L1Pointer = 0;
++    return;
++  }
++#endif
++
+   // Disable THP on whatever we actually mapped.
+   FEXCore::Allocator::VirtualTHPControl(reinterpret_cast<const void*>(AllocationBase), AllocationSize,
+                                         FEXCore::Allocator::THPControl::Disable);
+@@ -152,6 +166,11 @@ LookupCache::LookupCache(FEXCore::Context::ContextImpl* CTX)
+ }
+ 
+ LookupCache::~LookupCache() {
++#ifdef FEX_IOS_HOST
++  if (!AllocationBase) {
++    return;
++  }
++#endif
+   // ml606: free what was actually mapped. PagePointer/TotalCacheSize only
+   // describe the full layout and are wrong (PagePointer is 0) in L1-only mode.
+   FEXCore::Allocator::VirtualFree(reinterpret_cast<void*>(AllocationBase), AllocationSize);
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index fec669f..f9e3dca 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -4707,8 +4707,10 @@ OpDispatchBuilder::OpDispatchBuilder(FEXCore::Context::ContextImpl* ctx, FEXCore
+   }
+ }
+ 
+-void OpDispatchBuilder::ResetWorkingList() {
+-  IREmitter::ReownOrClaimBuffer();
++bool OpDispatchBuilder::ResetWorkingList() {
++  if (!IREmitter::ReownOrClaimBuffer()) {   // pool-alloc-null-v1 madeira-bcd
++    return false;
++  }
+ 
+   JumpTargets.clear();
+   BlockSetRIP = false;
+@@ -4717,6 +4719,7 @@ void OpDispatchBuilder::ResetWorkingList() {
+   CurrentCodeBlock = nullptr;
+   RegCache.Written = 0;
+   RegCache.Cached = 0;
++  return true;
+ }
+ 
+ void OpDispatchBuilder::UnhandledOp(OpcodeArgs) {
+diff --git a/FEXCore/Source/Utils/AllocWatch.cpp b/FEXCore/Source/Utils/AllocWatch.cpp
+index b1031f9..eac42e1 100644
+--- a/FEXCore/Source/Utils/AllocWatch.cpp
++++ b/FEXCore/Source/Utils/AllocWatch.cpp
+@@ -137,6 +137,11 @@ void Unwatch(const void* Ptr) {
+  *
+  * Ownership is per-slot now, so a pass only retires what it registered. */
+ void Clear() {
++  // allocwatch-clear-v1 madeira-bcd: nothing is watched (nothing registers a watch since ml621): nothing to retire and no thread id to read; the ARM64EC module's
++  // implicit TLS is not usable on a thread that has no TLS pointer yet (ZDWTFF)
++  if (!FEX_AllocWatch_Armed && LiveWatches.load(std::memory_order_relaxed) == 0) {
++    return;
++  }
+   const uint64_t Self = CurrentThreadId();
+   uint32_t Removed = 0;
+   for (auto& E : WatchTable) {
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+index 2024200..7a40ff3 100644
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -506,6 +506,10 @@ struct CpuStateFrame {
+   uint64_t IosCpuArea {};
+   uint64_t IosXpCallCount {};
+   uint64_t IosAliasHint {};
++  // madeira-bcd ec-exit-pool-v1: the entry whose pool copy held this thread's last target that was already a pool
++  // address (ExitFunctionECJitPool in ARM64EC/Module.S, at the offset ARM64EC/Module.cpp checks). It takes the 8 bytes
++  // of padding before x87_exact_int: no other field moves.
++  uint64_t IosAliasPoolHint {};
+ #endif
+ 
+   /* iOS-Madeira ml1205: per-thread ring of executed block-entry RIPs, on when
+diff --git a/FEXCore/include/FEXCore/Debug/InternalThreadState.h b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+index edad382..2e11e8d 100644
+--- a/FEXCore/include/FEXCore/Debug/InternalThreadState.h
++++ b/FEXCore/include/FEXCore/Debug/InternalThreadState.h
+@@ -39,6 +39,12 @@ namespace FEXCore::SHMStats {
+ struct ThreadStats;
+ };
+ 
++// callret-small-v1 madeira-bcd: defined in FEXCore Arm64Emitter.cpp, set by ARM64EC/Module.cpp
++// (MADEIRA_FEX_CALLRET_RESERVE_KB). See CallRetStackBytes below.
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++extern "C" uint32_t IosCallRetReserveBytes;
++#endif
++
+ namespace FEXCore::Core {
+ 
+ // Special-purpose replacement for std::unique_ptr to allow InternalThreadState to be standard layout.
+@@ -181,4 +187,27 @@ static_assert(
+ // Site must be one of the literals in Core.cpp's CallRetSiteNames[] to be counted.
+ void ResetCallRetStack(InternalThreadState* Thread, const char* Site);
+ 
++// callret-small-v1 madeira-bcd (tools/patch-fex-ios-callret-small.py): the size of every thread's
++// call-ret region in this process, guard pages excluded. With the shadow stack elided
++// (IosCallRetStackElided) the JIT neither reads nor writes the region, so MADEIRA_FEX_CALLRET_RESERVE_KB
++// may make it small; ARM64EC/Module.cpp sets IosCallRetReserveBytes once, before InitCore and the first
++// thread, and never changes it. 0 (the default) is CALLRET_STACK_SIZE and CALLRET_DEFAULT_OFFSET.
++inline size_t CallRetStackBytes() {
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  if (IosCallRetReserveBytes) {
++    return IosCallRetReserveBytes;
++  }
++#endif
++  return InternalThreadState::CALLRET_STACK_SIZE;
++}
++
++inline size_t CallRetDefaultOffset() {
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++  if (IosCallRetReserveBytes) {
++    return IosCallRetReserveBytes / 2;
++  }
++#endif
++  return InternalThreadState::CALLRET_DEFAULT_OFFSET;
++}
++
+ } // namespace FEXCore::Core
+diff --git a/Source/Windows/ARM64EC/IosJitAlias.cpp b/Source/Windows/ARM64EC/IosJitAlias.cpp
+index 892901a..92eca3a 100644
+--- a/Source/Windows/ARM64EC/IosJitAlias.cpp
++++ b/Source/Windows/ARM64EC/IosJitAlias.cpp
+@@ -32,7 +32,12 @@ struct IosAliasEntry {
+   uint64_t Size;
+   uint64_t _Padding;  // Keeps the struct 32-byte to make array stride a power of 2.
+ };
+-constexpr int kMaxEntries = 256;
++/* madeira-bcd alias-capacity-v1 (round 624, Borderlands GOTY Enhanced V0FQAS): room for 1024 entries; the limit in force
++ * (g_AliasCap) stays 256 unless env.MADEIRA_FEX_ALIAS_MAX asks for more (ProcessInit, IosAliasSetCapacity). Module.S walks
++ * IosAliasCount entries, never the array's size. */
++constexpr int kMaxEntries = 1024;
++static int g_AliasCap = 256;
++static uint64_t g_AliasRefused = 0;
+ 
+ // extern "C" storage (not anonymous-namespace) so Module.S's ExitFunctionEC
+ // can reach the table via adrp/:lo12: — it translates the branch target
+@@ -449,7 +454,7 @@ void BTCpu64IosAddAliasMapping(uint64_t PeBase, uint64_t JitBase, uint64_t Size)
+     }
+   }
+ 
+-  if (count >= kMaxEntries) {
++  if (count >= g_AliasCap) {   /* madeira-bcd alias-capacity-v1 */
+     /* ml1106: a silent refusal here means ExitFunctionEC never translates this
+      * image, so EVERY x64->EC call into it pays a Mach exec-fault redirect
+      * (ph-rdr59: 69k of every 100k redirects were one kernelbase export). */
+@@ -458,8 +463,7 @@ void BTCpu64IosAddAliasMapping(uint64_t PeBase, uint64_t JitBase, uint64_t Size)
+      * unix call that corrupted the running syscall's frame (gta-2237:
+      * RockstarService died at pc == its syscall frame). Count only
+      * (tools/patch-fex-ios-alias-full-quiet.py). */
+-    static uint64_t refused = 0;
+-    __atomic_fetch_add(&refused, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&g_AliasRefused, 1, __ATOMIC_RELAXED);   /* madeira-bcd alias-capacity-v1: read by IosAliasStats */
+     return;
+   }
+   g_Entries[count].PeBase = PeBase;
+@@ -469,6 +473,18 @@ void BTCpu64IosAddAliasMapping(uint64_t PeBase, uint64_t JitBase, uint64_t Size)
+   g_EntryCount = count + 1;
+ }
+ 
++/* madeira-bcd alias-capacity-v1: the limit (256..1024; ProcessInit, env.MADEIRA_FEX_ALIAS_MAX) and the table's state for
++ * the miss line. Called from Module.cpp, which cannot reach this TU's globals itself. */
++void IosAliasSetCapacity(int Cap) {
++  g_AliasCap = Cap < 256 ? 256 : Cap > kMaxEntries ? kMaxEntries : Cap;
++}
++
++void IosAliasStats(int* Count, int* Cap, uint64_t* Refused) {
++  *Count = g_EntryCount;
++  *Cap = g_AliasCap;
++  *Refused = __atomic_load_n(&g_AliasRefused, __ATOMIC_RELAXED);
++}
++
+ uint64_t IosJitTranslate(uint64_t Addr) {
+   int count = g_EntryCount;
+   for (int i = 0; i < count; i++) {
+diff --git a/Source/Windows/ARM64EC/Module.S b/Source/Windows/ARM64EC/Module.S
+index 668b1d2..3e6be1e 100644
+--- a/Source/Windows/ARM64EC/Module.S
++++ b/Source/Windows/ARM64EC/Module.S
+@@ -284,6 +284,7 @@ BeginSimulation:
+ #define IOS_FRAME_CPU_AREA 4080
+ #define IOS_FRAME_XP_COUNT 4088
+ #define IOS_FRAME_ALIAS_HINT 4096
++#define IOS_FRAME_ALIAS_POOL_HINT 4104
+ 
+   // ExitFunctionEC for exits from JIT code, where x28 is this thread's CpuStateFrame; installed as
+   // Pointers.ExitFunctionEC when AFP is off, so FPCR.NEP and FPCR.AH are never set and there is
+@@ -341,6 +342,89 @@ ios_ec_jit_xlate_loop:
+   b.hs ios_ec_jit_xlate_loop
+   str x16, [x28, #IOS_FRAME_ALIAS_HINT]
+   b ios_ec_xlate_hit
++
++  // madeira-bcd ec-exit-pool-v1 (round 670, engine review I10): ExitFunctionECJit with a second per-thread hint for targets
++  // that are already addresses inside an image's pool copy (method tables of a pool copy hold pool addresses). Such a
++  // target is in no entry's PE range, so ExitFunctionECJit walks the whole table without a hit on every call. Here a PE
++  // hint miss tests the pool range of the entry in IosAliasPoolHint; inside it the target goes on unchanged, as the walk
++  // would conclude. Where the PE walk ends without a hit, a second walk finds the entry whose pool range holds the target
++  // and makes it the pool hint. Live pool ranges and PE ranges are different mappings. Installed instead of
++  // ExitFunctionECJit with MADEIRA_FEX_EC_EXIT_POOL=1 (Module.cpp); same contract and clobbers.
++.global ExitFunctionECJitPool
++ExitFunctionECJitPool:
++  ldr x16, [x28, #IOS_FRAME_XP_COUNT]
++  add x16, x16, #1
++  str x16, [x28, #IOS_FRAME_XP_COUNT]
++  tst x16, #63
++  b.ne 2f
++  adrp x16, IosXpFex
++  add x16, x16, #:lo12:IosXpFex
++  mov x23, sp
++  ubfx x23, x23, #16, #4
++  add x17, x16, x23, lsl #6
++  add x17, x17, #64
++  mov x4, #64
++  stadd x4, [x17]
++  add x17, x16, #3136
++  mov x4, #1
++  ldadd x4, x23, [x17]
++  and x23, x23, #4095
++  add x17, x16, #3200
++  str x9, [x17, x23, lsl #3]
++2:
++  ldr x17, [x28, #IOS_FRAME_CPU_AREA]
++  strb wzr, [x17, #0x0] // ChpeV2CpuAreaInfo->InSimulation
++  ldr w17, [x28, #IOS_FRAME_SUSPEND_DOORBELL] // *ChpeV2CpuAreaInfo->SuspendDoorbell
++  cbnz w17, ExitFunctionSuspendPoint
++  ldr x16, [x28, #IOS_FRAME_ALIAS_HINT]
++  cbz x16, 3f
++  ldr x23, [x16]        // Entry.PeBase
++  sub x23, x9, x23
++  ldr x4, [x16, #16]    // Entry.Size
++  cmp x23, x4
++  b.lo ios_ec_xlate_hit
++3:
++  ldr x16, [x28, #IOS_FRAME_ALIAS_POOL_HINT]
++  cbz x16, ios_ec_pool_xlate_walk
++  ldr x23, [x16, #8]    // Entry.JitBase
++  sub x23, x9, x23
++  ldr x4, [x16, #16]    // Entry.Size
++  cmp x23, x4
++  b.lo ios_ec_xlate_done   // already inside a live pool copy: nothing to translate
++ios_ec_pool_xlate_walk:
++  adrp x17, IosAliasCount
++  ldr w17, [x17, #:lo12:IosAliasCount]
++  adrp x16, IosAliasEntries
++  add x16, x16, #:lo12:IosAliasEntries
++  add x16, x16, x17, lsl #5   // one past the last entry
++ios_ec_pool_xlate_loop:
++  cbz w17, ios_ec_pool_jit_walk
++  sub x16, x16, #32
++  sub w17, w17, #1
++  ldr x23, [x16]        // Entry.PeBase
++  sub x23, x9, x23
++  ldr x4, [x16, #16]    // Entry.Size
++  cmp x23, x4
++  b.hs ios_ec_pool_xlate_loop
++  str x16, [x28, #IOS_FRAME_ALIAS_HINT]
++  b ios_ec_xlate_hit
++ios_ec_pool_jit_walk:     // in no PE range: the entry whose pool copy holds the target, if any
++  adrp x17, IosAliasCount
++  ldr w17, [x17, #:lo12:IosAliasCount]
++  adrp x16, IosAliasEntries
++  add x16, x16, #:lo12:IosAliasEntries
++  add x16, x16, x17, lsl #5
++ios_ec_pool_jit_loop:
++  cbz w17, ios_ec_xlate_done
++  sub x16, x16, #32
++  sub w17, w17, #1
++  ldr x23, [x16, #8]    // Entry.JitBase
++  sub x23, x9, x23
++  ldr x4, [x16, #16]    // Entry.Size
++  cmp x23, x4
++  b.hs ios_ec_pool_jit_loop
++  str x16, [x28, #IOS_FRAME_ALIAS_POOL_HINT]
++  b ios_ec_xlate_done
+ #endif
+ 
+   // Called into by FEXCore
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index da94038..e29227f 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -77,6 +77,8 @@ extern "C" int ios_va_log_len;
+  * PE images are copied into the JIT pool. */
+ extern "C" uint64_t IosJitTranslate(uint64_t Addr);
+ extern "C" uint64_t IosJitReverseTranslate(uint64_t Addr);
++extern "C" void IosAliasSetCapacity(int Cap);                      // madeira-bcd alias-capacity-v1
++extern "C" void IosAliasStats(int* Count, int* Cap, uint64_t* Refused);   // madeira-bcd alias-capacity-v1
+ extern "C" uint64_t IosSubfloorToReal(uint64_t Addr);   // ml951
+ extern "C" uint64_t IosSubfloorToLow(uint64_t Addr);    // ml951
+ extern "C" uint64_t IosSubfloorClipSize(uint64_t LowAddr, uint64_t Size);  // ml951
+@@ -133,6 +135,7 @@ extern IMAGE_DOS_HEADER __ImageBase; // Provided by the linker
+ extern void* ExitFunctionEC;
+ #ifdef FEX_IOS_HOST
+ extern void* ExitFunctionECJit;
++extern void* ExitFunctionECJitPool;
+ #endif
+ extern void* CheckCall;
+ extern void* ExitFunctionSuspendPoint;
+@@ -284,6 +287,25 @@ ThreadCPUArea GetCPUArea() {
+ #endif
+ }
+ 
++// ec-no-cpu-area-v1 madeira-bcd (round 2026-11-11, R1-S3 / X1 S1c): a native ARM64 thread of an ARM64EC session (services.exe, cmd.exe, conhost.exe)
++// has TEB->ChpeV2CpuAreaInfo == NULL (build/ntdll-unix/thread_ios.c, "NOT setting cpu_area") although the ARM64EC ntdll still calls
++// these hooks for it. Such a thread is not emulated: there is no thread state to ask for. A TEB that cannot be read keeps the old path.
++inline bool HasCPUArea() {
++#ifdef FEX_IOS_HOST
++  const _TEB* Teb = IOSLoadTEB();
++#else
++  const _TEB* Teb = NtCurrentTeb();
++#endif
++  if (!Teb) {
++    return true;
++  }
++  return *reinterpret_cast<void* const*>(reinterpret_cast<uintptr_t>(Teb) + ThreadCPUArea::TEBCPUAreaOffset) != nullptr;
++}
++
++inline bool HasEmulatorThreadState() {
++  return HasCPUArea() && GetCPUArea().ThreadState();
++}
++
+ #ifdef FEX_IOS_HOST
+ /* iOS-Madeira ml259 PROBE (#44). The CEF thread (0098) executes FEX JIT with x28 == 0:
+  *   insn ldr x0,[x28,#0x658] faults with addr=0x658 -- the fault address IS the
+@@ -841,8 +863,12 @@ public:
+       static uint32_t QueryFailCount = 0;
+       if (QueryFailCount < 12) {
+         QueryFailCount++;
+-        LogMan::Msg::EFmt("[iOS-xquery] MISS tracker={} addr={:#x} rev={:#x}",
+-                          static_cast<void*>(&*InvalidationTracker), Address, IosJitReverseTranslate(Address));
++        int AliasCount = 0, AliasCap = 0;   /* madeira-bcd alias-capacity-v1: how full the table is */
++        uint64_t AliasRefused = 0;
++        IosAliasStats(&AliasCount, &AliasCap, &AliasRefused);
++        LogMan::Msg::EFmt("[iOS-xquery] MISS tracker={} addr={:#x} rev={:#x} alias-table={}/{} refused={}",
++                          static_cast<void*>(&*InvalidationTracker), Address, IosJitReverseTranslate(Address), AliasCount, AliasCap,
++                          AliasRefused);
+       }
+     }
+ #endif
+@@ -1005,6 +1031,22 @@ NTSTATUS ProcessInit() {
+     _stricmp(HistoryName.c_str(), "Launcher.exe") == 0 && !(HistoryOpt && HistoryOpt[0] == '0');
+   LogMan::Msg::IFmt("FEX: branch-history-v1 madeira-bcd enabled={} exe={}",
+                    FEXCore::Core::IosGuestBranchTraceEnabled != 0, ExecutableName);
++  {
++    /* madeira-bcd alias-capacity-v1 (round 624): env.MADEIRA_FEX_ALIAS_MAX = 1024 lets this process's alias table hold more than
++     * 256 image copies (Borderlands GOTY Enhanced: 304). Unset or not a number: 256, as before. */
++    const char* CapOpt = getenv("MADEIRA_FEX_ALIAS_MAX");
++    int Cap = 0;
++    for (const char* p = CapOpt; p && *p >= '0' && *p <= '9' && Cap < 100000; p++) {
++      Cap = Cap * 10 + (*p - '0');
++    }
++    if (Cap > 0) {
++      int Count = 0, InForce = 0;
++      uint64_t Refused = 0;
++      IosAliasSetCapacity(Cap);
++      IosAliasStats(&Count, &InForce, &Refused);
++      LogMan::Msg::IFmt("[iOS-alias] madeira-bcd alias table limit {} (MADEIRA_FEX_ALIAS_MAX={}) exe={}", InForce, CapOpt, ExecutableName);
++    }
++  }
+ #endif
+ 
+ 
+@@ -1091,6 +1133,27 @@ NTSTATUS ProcessInit() {
+ #endif
+ #endif
+ 
++#ifdef FEX_IOS_HOST
++  /* madeira-bcd: Launcher full SMC v1. Keep the configured SMC policy by
++   * default: the full-validator trial did not fix the HLT and produces
++   * larger JIT blocks. Explicit opt-in still checks original bytes before
++   * each guest instruction and recompiles changed blocks with FEX's
++   * existing validator. This is not a trap bypass or a single step. */
++  {
++    const auto SmcName = fextl::string {ExecutableName};
++    const char* SmcOpt = getenv("MADEIRA_LAUNCHER_FULL_SMC");
++    const char* SmcExplicit = getenv("FEX_SMCCHECKS");
++    const bool SmcEnable = _stricmp(SmcName.c_str(), "Launcher.exe") == 0 &&
++                          SmcOpt && strcmp(SmcOpt, "1") == 0 && !(SmcExplicit && SmcExplicit[0]);
++    if (SmcEnable) {
++      FEXCore::Config::Set(FEXCore::Config::CONFIG_SMCCHECKS,
++                          fextl::fmt::format("{}", static_cast<unsigned>(FEXCore::Config::CONFIG_SMC_FULL)));
++    }
++    FEX_CONFIG_OPT(SmcEffective, SMCCHECKS);
++    LogMan::Msg::IFmt("FEX: launcher-smc-v1 madeira-bcd enabled={} mode={} exe={}",
++                     SmcEnable, static_cast<unsigned>(SmcEffective()), ExecutableName);
++  }
++#endif
+   FEXCore::Config::Set(FEXCore::Config::CONFIG_IS64BIT_MODE, "1");
+ 
+   FEXCore::Profiler::Init("", "");
+@@ -1116,6 +1179,14 @@ NTSTATUS ProcessInit() {
+     const char* LeanOpt = getenv("MADEIRA_FEX_EC_EXIT_LEAN");
+     IosEcExitLean = !HostFeatures.SupportsAFP && !(LeanOpt && strcmp(LeanOpt, "0") == 0);
+     LogMan::Msg::IFmt("FEX: ec-exit-lean-v1 madeira-bcd enabled={} afp={}", IosEcExitLean != 0, HostFeatures.SupportsAFP);
++    /* madeira-bcd ec-exit-pool-v1 (round 670, engine review I10): MADEIRA_FEX_EC_EXIT_POOL=1 installs ExitFunctionECJitPool, the
++     * lean exit with a per-thread hint for targets already inside a pool copy; only on top of the lean exit. IosEcExitLean = 2
++     * says so (no new data word in this file). Default off. */
++    const char* PoolOpt = getenv("MADEIRA_FEX_EC_EXIT_POOL");
++    if (IosEcExitLean && PoolOpt && strcmp(PoolOpt, "1") == 0) {
++      IosEcExitLean = 2;
++    }
++    LogMan::Msg::IFmt("FEX: ec-exit-pool-v1 madeira-bcd enabled={}", IosEcExitLean == 2);
+ #endif
+   }
+ 
+@@ -1206,6 +1277,32 @@ NTSTATUS ProcessInit() {
+     IosCallRetStackElided = !(CallRetOpt && strcmp(CallRetOpt, "0") == 0);
+     LogMan::Msg::IFmt("FEX: callret-elide-v1 madeira-bcd enabled={}", IosCallRetStackElided != 0);
+   }
++#endif
++#ifdef FEX_IOS_HOST
++  {
++    /* callret-lean-v1 madeira-bcd (tools/patch-fex-ios-callret-lean.py): the JIT reads the same variable itself, the same way
++     * (CallRetLeanEnabled in JIT.cpp); here it is only said in the log, and only when it is on. */
++    const char* LeanOpt = getenv("MADEIRA_FEX_CALLRET_LEAN");
++    if (LeanOpt && LeanOpt[0] == '1' && !LeanOpt[1]) {
++      LogMan::Msg::IFmt("FEX: callret-lean-v1 madeira-bcd enabled=1 (no suspend check at the point a guest CALL returns to)");
++    }
++  }
++#endif
++#ifdef FEX_IOS_HOST
++  {
++    /* callret-small-v1 madeira-bcd: with the stack elided nothing touches a thread's call-ret region, so
++     * MADEIRA_FEX_CALLRET_RESERVE_KB (64 to 8191 KiB, rounded up to 64 KiB, guard pages included) sets how
++     * much of the FEX arena each thread's region takes instead of 8 MiB + 8 KiB. Unset, 0, out of range or
++     * with the stack kept: today's size. Set before InitCore and the first thread; never changed after. */
++    const char* ReserveOpt = getenv("MADEIRA_FEX_CALLRET_RESERVE_KB");
++    const long ReserveKB = ReserveOpt ? atol(ReserveOpt) : 0;
++    IosCallRetReserveBytes = 0;
++    if (IosCallRetStackElided && ReserveKB >= 64 && ReserveKB < 8192) {
++      const uint64_t Total = ((uint64_t)ReserveKB * 1024 + 0xFFFF) & ~uint64_t {0xFFFF};
++      IosCallRetReserveBytes = (uint32_t)(Total - 2 * FEXCore::Utils::FEX_PAGE_SIZE);
++    }
++    LogMan::Msg::IFmt("FEX: callret-small-v1 madeira-bcd reserve={:#x}", IosCallRetReserveBytes);
++  }
+ #endif
+   CTX->InitCore();
+   Exception::HandlerConfig.emplace(*CTX);
+@@ -1326,6 +1423,8 @@ NTSTATUS ProcessInit() {
+ void ProcessTerm(HANDLE Handle, BOOL After, NTSTATUS Status) {
+   if (!After) {
+     ProcessTerminating.store(true, std::memory_order_relaxed);
++  } else if (Status) {
++    ProcessTerminating.store(false, std::memory_order_relaxed);
+   }
+ }
+ 
+@@ -1546,6 +1645,9 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+     if (IosDeferAvLog) IosLogAv();   /* ml1055: NOT self-modifying code -- a real fault, always logged */
+   }
+ 
++  if (!CTX) {   // ec-teardown-ctx-v1 madeira-bcd (round 626): the emulator was torn down while the process ends; nothing here can
++    return false;   // handle this exception, so it goes on to Wine (as for any pc outside the JIT) instead of faulting here
++  }
+   bool IsJIT = CTX->IsAddressInCodeBuffer(Thread, NativeContext->Pc);
+   if (Exception->ExceptionCode == EXCEPTION_DATATYPE_MISALIGNMENT && Exception::HandleUnalignedAccess(CPUArea, *NativeContext, IsJIT)) {
+     LogMan::Msg::DFmt("Handled unaligned atomic: new pc: {:X}", NativeContext->Pc);
+@@ -1596,6 +1698,9 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+ }
+ 
+ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestContext, ARM64_NT_CONTEXT* NativeContext) {
++  if (!HasCPUArea()) {   // ec-no-cpu-area-v1 madeira-bcd: a native ARM64 thread of an ARM64EC session is not emulated; Wine goes on with the exception
++    return STATUS_SUCCESS;
++  }
+   bool Cont {};
+   if (Exception->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+     const auto FaultAddress = static_cast<uint64_t>(Exception->ExceptionInformation[1]);
+@@ -1652,7 +1757,7 @@ NTSTATUS ResetToConsistentState(EXCEPTION_RECORD* Exception, CONTEXT* GuestConte
+  * required for its correctness. Drop the BEFORE/AFTER mutex entirely
+  * and just call into the tracker directly on AFTER. */
+ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL After, NTSTATUS Status) {
+-  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
++  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+     return;
+   }
+ 
+@@ -1665,7 +1770,7 @@ void NotifyMemoryAlloc(void* Address, SIZE_T Size, ULONG Type, ULONG Prot, BOOL
+ }
+ 
+ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NTSTATUS Status) {
+-  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
++  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+     return;
+   }
+ 
+@@ -1677,7 +1782,7 @@ void NotifyMemoryFree(void* Address, SIZE_T Size, ULONG FreeType, BOOL After, NT
+ }
+ 
+ void NotifyMemoryProtect(void* Address, SIZE_T Size, ULONG NewProt, BOOL After, NTSTATUS Status) {
+-  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
++  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+     return;
+   }
+ 
+@@ -1803,7 +1908,7 @@ NTSTATUS NotifyMapViewOfSection(void* Unk1, void* Address, void* Unk2, SIZE_T Si
+ }
+ 
+ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
+-  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
++  if (!InvalidationTracker || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+     return;
+   }
+ 
+@@ -1819,7 +1924,7 @@ void NotifyUnmapViewOfSection(void* Address, BOOL After, NTSTATUS Status) {
+ }
+ 
+ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+-  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
++  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+     return;
+   }
+ 
+@@ -1828,7 +1933,7 @@ void FlushInstructionCacheHeavy(const void* Address, SIZE_T Size) {
+ }
+ 
+ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
+-  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
++  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+     return;
+   }
+ 
+@@ -1837,7 +1942,7 @@ void BTCpu64FlushInstructionCache(const void* Address, SIZE_T Size) {
+ }
+ 
+ void BTCpu64NotifyMemoryDirty(void* Address, SIZE_T Size) {
+-  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !GetCPUArea().ThreadState()) {
++  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !HasEmulatorThreadState()) {   // ec-no-cpu-area-v1 madeira-bcd
+     return;
+   }
+ 
+@@ -1876,7 +1981,7 @@ static bool* IosInLockedRWXReadSlot() {
+ }
+ 
+ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After, NTSTATUS Status) {
+-  auto* ThreadState = GetCPUArea().ThreadState();
++  auto* ThreadState = HasCPUArea() ? GetCPUArea().ThreadState() : nullptr;   // ec-no-cpu-area-v1 madeira-bcd
+   bool* InLockedRead = IosInLockedRWXReadSlot();
+ 
+   if (After) {
+@@ -1891,7 +1996,7 @@ void BTCpu64NotifyReadFile(HANDLE Handle, void* Address, SIZE_T Size, BOOL After
+     return;
+   }
+ 
+-  if (!InvalidationTracker || ProcessTerminating.load(std::memory_order_relaxed) || !ThreadState) {
++  if (!InvalidationTracker || !ThreadState) {
+     return;
+   }
+ 
+@@ -2035,6 +2140,9 @@ static void IosTiLog(const char* msg) {
+ #endif
+ 
+ NTSTATUS ThreadInit() {
++  if (!HasCPUArea()) {   // ec-no-cpu-area-v1 madeira-bcd: a native ARM64 thread of an ARM64EC session has no emulator state to build
++    return STATUS_SUCCESS;
++  }
+ #ifdef FEX_IOS_HOST
+   /* iOS-Madeira diagnostic: log entry to thread-init so we can confirm Wine
+    * is calling BTCpu64ThreadInit for the main x86_64 thread before the
+@@ -2195,10 +2303,12 @@ NTSTATUS ThreadInit() {
+   static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosCpuArea) == 4080, "IOS_FRAME_CPU_AREA in Module.S");
+   static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosXpCallCount) == 4088, "IOS_FRAME_XP_COUNT in Module.S");
+   static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosAliasHint) == 4096, "IOS_FRAME_ALIAS_HINT in Module.S");
++  static_assert(offsetof(FEXCore::Core::CpuStateFrame, IosAliasPoolHint) == 4104, "IOS_FRAME_ALIAS_POOL_HINT in Module.S");
+   // ExitFunctionECJit reads the CPU area from the frame; the doorbell it reads is the frame's own
+   // SuspendDoorbell, which CPUArea.Area->SuspendDoorbell points at (set below).
+   Thread->CurrentFrame->IosCpuArea = reinterpret_cast<uint64_t>(CPUArea.Area);
+-  Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(IosEcExitLean ? &ExitFunctionECJit : &ExitFunctionEC);
++  Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(IosEcExitLean == 2 ? &ExitFunctionECJitPool
++                                                                               : IosEcExitLean ? &ExitFunctionECJit : &ExitFunctionEC);
+ #else
+   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
+ #endif
+@@ -2545,6 +2655,10 @@ NTSTATUS ThreadTerm(HANDLE Thread, LONG ExitCode) {
+ 
+   FEX::Windows::CallRetStack::DestroyThread(ThreadState);
+   CTX->DestroyThread(ThreadState);
++  // threadterm-clear-area-v1 madeira-bcd: the state is gone; the CPU area must not name it (an exception on this thread reaches ResetToConsistentState,
++  // whose `!CPUArea.ThreadState()` guard is for exactly this: Splinter Cell Conviction 2QWXFW read the freed state through the stale slot)
++  CPUArea.ThreadState() = nullptr;
++  CPUArea.StateFrame() = nullptr;
+   ::VirtualFree(reinterpret_cast<void*>(CPUArea.EmulatorStackLimit()), 0, MEM_RELEASE);
+   if (ThreadTID == GetCurrentThreadId()) {
+     static std::atomic<uint32_t> DeinitCount;
+diff --git a/Source/Windows/Common/CallRetStack.h b/Source/Windows/Common/CallRetStack.h
+index 30613ed..68d86eb 100644
+--- a/Source/Windows/Common/CallRetStack.h
++++ b/Source/Windows/Common/CallRetStack.h
+@@ -24,8 +24,9 @@ struct CallRetStackInfo {
+ CallRetStackInfo GetInfoThread(FEXCore::Core::InternalThreadState* Thread) {
+   uint64_t Base = reinterpret_cast<uint64_t>(Thread->CallRetStackBase);
+   // Leave some room from the base for the default location to allow for underflows without constant exceptions
+-  return {Base - FEXCore::Utils::FEX_PAGE_SIZE, Base + FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + FEXCore::Utils::FEX_PAGE_SIZE,
+-          Base + FEXCore::Core::InternalThreadState::CALLRET_DEFAULT_OFFSET};
++  /* callret-small-v1 madeira-bcd: the process-wide region size (8 MiB unless MADEIRA_FEX_CALLRET_RESERVE_KB). */
++  return {Base - FEXCore::Utils::FEX_PAGE_SIZE, Base + FEXCore::Core::CallRetStackBytes() + FEXCore::Utils::FEX_PAGE_SIZE,
++          Base + FEXCore::Core::CallRetDefaultOffset()};
+ }
+ 
+ /* Returns false if the call-ret stack could not be placed.
+@@ -88,7 +89,7 @@ bool InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+ #endif
+ 
+   // Allocate the call-ret stack with guard pages on both sides
+-  const size_t CallRetStackAllocSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE;
++  const size_t CallRetStackAllocSize = FEXCore::Core::CallRetStackBytes() + 2 * FEXCore::Utils::FEX_PAGE_SIZE;
+   const void* CallRetStackAlloc = nullptr;
+ #ifdef FEX_IOS_HOST
+   /* iOS-Madeira ml324: steer the call-ret stack out of the guest VA band.
+@@ -143,9 +144,8 @@ bool InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+     return false;
+   }
+ 
+-  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc,
+-                                  FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE);
+-  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE + 2 * FEXCore::Utils::FEX_PAGE_SIZE,
++  FEXCore::Allocator::VirtualName("FEXMem_CallRetStacks", CallRetStackAlloc, CallRetStackAllocSize);
++  FEXCore::Allocator::VirtualTHPControl(CallRetStackAlloc, CallRetStackAllocSize,
+                                         FEXCore::Allocator::THPControl::Disable);
+ 
+   Thread->CallRetStackBase = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(CallRetStackAlloc) + FEXCore::Utils::FEX_PAGE_SIZE);
+@@ -162,10 +162,10 @@ bool InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+ #ifdef FEX_IOS_HOST
+       InjectCommit ||
+ #endif
+-      !::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE, MEM_COMMIT,
++      !::VirtualAlloc(Thread->CallRetStackBase, FEXCore::Core::CallRetStackBytes(), MEM_COMMIT,
+                       PAGE_READWRITE)) {
+     LogMan::Msg::EFmt("[callret] COMMIT FAILED: {:#x} bytes at {} -- releasing the reservation",
+-                      (unsigned long long)FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE,
++                      (unsigned long long)FEXCore::Core::CallRetStackBytes(),
+                       Thread->CallRetStackBase);
+     ::VirtualFree(const_cast<void*>(CallRetStackAlloc), 0, MEM_RELEASE);
+     Thread->CallRetStackBase = nullptr;
+@@ -183,7 +183,7 @@ bool InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+    * wine's commit really hands back nonzero pages. */
+ #ifdef FEX_IOS_HOST
+   {
+-    size_t Stale = FEXCore::Allocator::ZeroScrub(Thread->CallRetStackBase, FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++    size_t Stale = FEXCore::Allocator::ZeroScrub(Thread->CallRetStackBase, FEXCore::Core::CallRetStackBytes());
+     LogMan::Msg::EFmt("[callret] zero-scrub rev=ml362 stale=0x{:x}", Stale);
+   }
+ #endif
+@@ -210,7 +210,7 @@ bool InitializeThread(FEXCore::Core::InternalThreadState* Thread) {
+       LogMan::Msg::EFmt("[callret-geom] base={:#x} default={:#x} size={:#x} "
+                         "guard-window=[base+0x200000, base+0x600000) grows-DOWN",
+                         reinterpret_cast<uint64_t>(Thread->CallRetStackBase), Info.DefaultLocation,
+-                        FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE);
++                        FEXCore::Core::CallRetStackBytes());
+       /* iOS-Madeira ml271: print the REAL CpuStateFrame offsets once.
+        *
+        * The ntdll-unix side reads these fields out of x28 in signal handlers using
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+index 6676be2..47d0f85 100644
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -59,6 +59,21 @@ uint64_t InvalidationTracker::OwnedSharedMutex::Self() {
+ static std::atomic<uint64_t> NestedNotificationSkips {0};
+ static std::atomic<uint64_t> NestedNotificationSkipsReported {0};
+ 
++// section-skip-v1 madeira-bcd (tools/patch-fex-ios-section-skip.py): MADEIRA_FEX_SECTION_SKIP=1 turns on the skip for unmapped sections that
++// were never executable (InvalidateContainingSection). Exactly "1"; off otherwise. Read once.
++static bool SectionSkipEnabled() {
++  static const bool Enabled = [] {
++    const char* Env = getenv("MADEIRA_FEX_SECTION_SKIP");
++    const bool On = Env && Env[0] == '1' && !Env[1];
++    if (On) {
++      LogMan::Msg::EFmt("[iOS-xrem] madeira-bcd section-skip=1 (MADEIRA_FEX_SECTION_SKIP=1): an unmapped section that was never "
++                        "executable takes no invalidation");
++    }
++    return On;
++  }();
++  return Enabled;
++}
++
+ #if !defined(ARCHITECTURE_arm64ec)
+ InvalidationTracker::InvalidationTracker(FEXCore::Context::Context& CTX,
+                                          const std::unordered_map<DWORD, FEXCore::Core::InternalThreadState*>& Threads, uint64_t GuestBase)
+@@ -472,12 +487,49 @@ InvalidationTracker::InvalidateContainingSectionResult InvalidationTracker::Inva
+     SectionSize += Info.RegionSize;
+   }
+ 
+-  InvalidateIntervalInternal(SectionBase, SectionSize);
++  /* section-skip-v1 madeira-bcd (tools/patch-fex-ios-section-skip.py, willfaust/FEX pull request #40 by Dragooon): with
++   * MADEIRA_FEX_SECTION_SKIP=1 a freed section that never was executable has nothing to invalidate. Nothing is compiled from a
++   * range outside XIntervals, and a range leaves XIntervals only after it is invalidated. A range that touches a sub-floor
++   * image's window (either of its two names, ml1207) takes the full path regardless. */
++  bool SkipInvalidation = false;
++  if (Free && SectionSkipEnabled()) {
++    // section-skip-v1 decision begin
++    bool Executable;
++    {
++      std::unique_lock Lock(IntervalsLock);
++      Executable = XIntervals.Intersect({SectionBase, SectionBase + SectionSize});
++    }
++#if defined(FEX_IOS_HOST) && defined(ARCHITECTURE_arm64ec)
++    {
++      const uint64_t End = SectionBase + SectionSize;
++      uint64_t Low, Real, WinSize;
++      for (int i = 0; !Executable && IosSubfloorEnum(i, &Low, &Real, &WinSize); i++) {
++        if (WinSize && ((SectionBase < Low + WinSize && End > Low) || (Real && SectionBase < Real + WinSize && End > Real))) {
++          Executable = true;
++        }
++      }
++    }
++#endif
++    SkipInvalidation = !Executable;
++    // section-skip-v1 decision end
++  }
++  if (!SkipInvalidation) {
++    InvalidateIntervalInternal(SectionBase, SectionSize);
++  }
+ 
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+-    LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
+-                      SectionBase, SectionBase + SectionSize);
++    if (SkipInvalidation) {
++      static std::atomic<uint32_t> DataUnmaps;
++      const auto N = DataUnmaps.fetch_add(1, std::memory_order_relaxed) + 1;
++      if (N <= 8 || !(N & 1023)) {
++        LogMan::Msg::EFmt("[iOS-xrem] via=section-data #{} tracker={} {:#x}-{:#x}: never executable, no invalidation", N,
++                          static_cast<void*>(this), SectionBase, SectionBase + SectionSize);
++      }
++    } else {
++      LogMan::Msg::EFmt("[iOS-xrem] via=section tracker={} {:#x}-{:#x}", static_cast<void*>(this),
++                        SectionBase, SectionBase + SectionSize);
++    }
+     XIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     RWXIntervals.Remove({SectionBase, SectionBase + SectionSize});
+     ForgetHotSMCPages(SectionBase, SectionBase + SectionSize);
+@@ -760,6 +812,48 @@ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRangeLocke
+ #else
+ FEXCore::HLE::ExecutableRangeInfo InvalidationTracker::QueryExecutableRange(uint64_t Address) {
+   std::shared_lock Lock(IntervalsLock);
++#ifdef FEX_IOS_HOST
++  // turing-exec-recheck-v1: a live executable view of a data section can miss
++  // the ARM64EC image notification. Recover just the missing guest page.
++  static const bool Recheck = [] {
++    const auto* Value = std::getenv("MADEIRA_FEX_EXEC_RECHECK");
++    return Value && Value[0] == '1' && Value[1] == '\0';
++  }();
++  if (Recheck && !XIntervals.Query(Address).Enclosed) {
++    Lock.unlock();
++    bool Restored = false;
++    const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
++    const auto PageSize = FEXCore::Utils::FEX_PAGE_SIZE;
++    {
++      std::unique_lock WriteLock(IntervalsLock);
++      if (!XIntervals.Query(Address).Enclosed && Page <= std::numeric_limits<uint64_t>::max() - PageSize) {
++        MEMORY_BASIC_INFORMATION Mem {};
++        // As in the WOW64 lookup, take this snapshot while serializing interval
++        // changes. Wine remains authoritative for commitment and protection.
++        if (VirtualQuery(reinterpret_cast<LPCVOID>(Address), &Mem, sizeof(Mem)) == sizeof(Mem) &&
++            Mem.State == MEM_COMMIT && Mem.Type == MEM_MAPPED &&
++            !(Mem.Protect & (PAGE_GUARD | PAGE_NOACCESS)) && ProtHasExec(Mem.Protect)) {
++          const auto Base = reinterpret_cast<uint64_t>(Mem.BaseAddress);
++          if (Page >= Base && Page - Base < Mem.RegionSize && Mem.RegionSize - (Page - Base) >= PageSize) {
++            const FEXCore::IntervalList<uint64_t>::Interval Span {Page, Page + PageSize};
++            XIntervals.Insert(Span);
++            if (ProtIsWritable(Mem.Protect)) {
++              RWXIntervals.Insert(Span);
++            }
++            Restored = true;
++          }
++        }
++      }
++    }
++    if (Restored) {
++      static std::atomic<uint32_t> Logged {0};
++      if (Logged.fetch_add(1, std::memory_order_relaxed) < 32) {
++        LogMan::Msg::EFmt("[tc-exec-recheck] restored guest page {:#x}", Page);
++      }
++    }
++    Lock.lock();
++  }
++#endif
+ #endif
+   const auto XResult = XIntervals.Query(Address);
+   if (!XResult.Enclosed) {

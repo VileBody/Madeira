@@ -12,9 +12,9 @@ set -eu
 R="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 export PATH="$R/toolchains/llvm-mingw-20260421-ucrt-macos-universal/bin:$PATH"
 B="$R/FEX/build-arm64ec"
-# Madeira's own FEX changes (build/fex-patches/README.md).
-bash "$R/build/fex-patches/apply.sh"
-cmake -S "$R/FEX" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+S="$(python3 "$R/build/fex-patches/prepare-windows.py" arm64ec)"
+O="$B/objects/$(basename "$S")"
+cmake -S "$S" -B "$O" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_DISABLE_FIND_PACKAGE_fmt=ON -DCMAKE_DISABLE_FIND_PACKAGE_range-v3=ON \
     -DCMAKE_DISABLE_FIND_PACKAGE_unordered_dense=ON \
     -DCMAKE_TOOLCHAIN_FILE="$R/FEX/Data/CMake/toolchain_mingw.cmake" \
@@ -25,6 +25,8 @@ cmake -S "$R/FEX" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_FEXCONFIG=ON -DENABLE_CLANG_THUNKS=ON -DENABLE_CCACHE=ON \
     -DBUILD_TESTING=OFF -DBUILD_THUNKS=OFF -DENABLE_ASSERTIONS=OFF \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5
-cmake --build "$B" --target arm64ecfex
+cmake --build "$O" --target arm64ecfex
 mkdir -p "$R/app/Madeira/arm64ec-windows"
+mkdir -p "$B/Bin"
+cp "$O/Bin/libarm64ecfex.dll" "$B/Bin/libarm64ecfex.dll"
 cp "$B/Bin/libarm64ecfex.dll" "$R/app/Madeira/arm64ec-windows/xtajit64.dll" && ls -l "$R/app/Madeira/arm64ec-windows/xtajit64.dll"

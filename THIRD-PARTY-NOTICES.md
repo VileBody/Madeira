@@ -1,5 +1,9 @@
 # Third-party components
 
+Includes work from BCD by thebcd69 (https://github.com/thebcd69/bcd-games)
+
+The Windows FEX modules include changes from BCD v0.1.1000 dated 2026-12-05 for this Madeira build. Source, patch details and original notices are in build/fex-patches/README.md and the bundled LICENSE-BCD.md.
+
 Madeira is built from several upstream projects plus original work. Each
 component keeps its own license. This file records what is here, what ships in
 the binary, and what is still unresolved.

@@ -233,6 +233,7 @@ struct SettingsPageView: View {
 struct SettingsCreditsSection: View {
     var body: some View {
         Section {
+            Text(verbatim: "Includes work from BCD by thebcd69 (https://github.com/thebcd69/bcd-games)")
             MadeiraCredit(name: "Will Faust", handle: "willfaust", role: "Created Madeira")
             MadeiraCredit(name: "Nick", handle: "125hz", role: "32-bit game support, the game library and Madeira Dock")
             MadeiraCredit(name: "Jfishin", handle: "Jfishin", role: "The original native Steam sign-in, library and downloads")

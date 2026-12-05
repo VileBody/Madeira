@@ -234,12 +234,12 @@ class RuntimeTests(unittest.TestCase):
                                   ('wow64', 'wow64fex', 'libwow64fex.dll')]:
             relative = f'build/fex-{arch}/build.sh'
             script = self.write(relative, (ROOT / relative).read_bytes())
-            self.write('build/fex-patches/apply.sh', (ROOT / 'build/fex-patches/apply.sh').read_bytes())
-            self.write(f'FEX/build-{arch}/CMakeCache.txt', b'partial configure')
+            self.write('build/fex-patches/prepare-windows.py', b'print("fixture-source")\n')
+            self.write(f'FEX/build-{arch}/objects/fixture-source/CMakeCache.txt', b'partial configure')
             binary = self.root / f'FEX/build-{arch}/Bin/{dll}'
             cmake = self.write('bin/cmake', b'#!/bin/sh\nset -eu\n'
                 b'if [ "$1" = -S ]; then touch "$CONFIGURED"; '
-                b'else test -f "$CONFIGURED"; mkdir -p "$(dirname "$BINARY")"; echo binary > "$BINARY"; fi\n')
+                b'else test -f "$CONFIGURED"; mkdir -p "$2/Bin"; echo binary > "$2/Bin/${BINARY##*/}"; fi\n')
             cmake.chmod(0o755)
             (self.root / 'app/Madeira/aarch64-windows').mkdir(parents=True, exist_ok=True)
             subprocess.run(['bash', str(script)], cwd=self.root,
